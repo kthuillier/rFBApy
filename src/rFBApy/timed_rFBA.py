@@ -9,6 +9,8 @@ from collections.abc import Iterable
 from math import exp, floor, inf, isnan, log, log10
 from pathlib import Path
 
+import copy
+
 import pandas as pd  # type: ignore
 
 # ~ Custom modules
@@ -24,11 +26,16 @@ from rFBApy.metabolic_network import MetabolicNetwork
 from rFBApy.regulatory_network import RegulatoryNetwork
 
 # ~ Custom type
-PendingEvents = dict[str, tuple[int, float]]
+PendingEvents = dict[str, list[tuple[int, float]]]
+    # Les listes sont supposées triées dans l'ordre croissant selon le float.
 
 # ==============================================================================
 # Global
 # ==============================================================================
+TAG_METABOLITE: str = "(met)"
+TAG_REACTION: str = "(reaction)"
+TAG_REGULATION: str = "(state)"
+
 TIME_TOLERANCE: float = 1e-8
 METABOLITE_TOLERANCE: float = 1e-8
 FLUX_TOLERANCE: float = 1e-8
@@ -44,26 +51,24 @@ def schedule_regulatory_transitions(
     pending_events: PendingEvents,
     current_time: float,
 ) -> PendingEvents:
-    pending_events_: PendingEvents = pending_events.copy()
+    pending_events_: PendingEvents = copy.deepcopy(pending_events)
 
     for key, value in desired_x.items():
-        if value is None:
+        if value is None or key in mn.metabolites(True, False):
             continue
 
-        # La présence/absence d'une métabolite est une information toujours connue
-        # par la régulation comme c'est elle qui permet de décider les autres élements.
-        if key in mn.metabolites(True, False):
+        events = pending_events_.get(key, [])
+        projected_state = events[-1][0] if events else x.get(key)
+
+        # Si l'état "actuel" en current_time + delay est encore `value`, on ignore
+        # l'actualisation car on sera forcément encore sur `value`.
+        if projected_state == value:
             continue
 
-        if x.get(key) == value:
-            _ = pending_events_.pop(key, None)
-            # On "annule" les modifications qui pourraient arriver
-            continue
+        pending_events_.setdefault(key, []).append(
+            (value, current_time + REGULATORY_DELAY)
+        )
 
-        if key in pending_events_ and pending_events_[key][0] == value:
-            continue
-
-        pending_events_[key] = (value, current_time + REGULATORY_DELAY)
     return pending_events_
 
 def initialize_simulation(
@@ -77,22 +82,23 @@ def initialize_simulation(
     settings: dict[str, bool | int | float],  # noqa: B006
     biomass: float,
     time_tolerance: float,
+    lpeps: float,
     pfba: bool = True,
 ) -> tuple[dict[str, float], dict[str, float], dict[str, int | None], float, float, PendingEvents]:
     v: dict[str, float] = {r: 0.0 for r in mn.reactions()}
     w: dict[str, float] = {
         m: concentrations.get(m, 0.0) for m in mn.metabolites(True, False)
     }
+
+    x: dict[str, int | None] = state.copy()
+    x.update({
+        m: int(concentrations.get(m, 0.0) > METABOLITE_TOLERANCE)
+        for m in mn.metabolites(True, False)
+    })
     pending_events = {}
     if (bn is not None):
-        x: dict[str, int | None] = state.copy()
-        x |= {n: 0 for n in bn if n in mn.reactions()}
-        # Reactions are set to 0 at the start because of the delay.
-        # Currently, it overwrites `state` on reaction nodes.
-
         desired_x: dict[str, int | None] = bn(
             {n: None for n in bn if n not in mn.metabolites(True, False)}
-            | {n: 1 if w.get(n, 0) > METABOLITE_TOLERANCE else 0 for n in mn.metabolites(True, False)}
             | {n: None for n in mn.reactions()}
             | x
             | mutations
@@ -105,16 +111,40 @@ def initialize_simulation(
             pending_events,
             0.0,
         )
+
+        x |= {n: None for n in bn if n in mn.reactions() and n not in state}
+
+    bounds: dict[str, tuple[float, float]] = update_metabolic_bounds(mn, w)
+    if bn is not None:
+        bounds |= {
+            n: (0.0, 0.0)
+            for n in bn
+            if n in mn.reactions() and x[n] is not None and x[n] == 0
+        }
+    
+    opt, v = fba.solve(bounds, pfba=pfba)
+    if opt is None or opt < 0:  # FIXME
+        opt = 0.0
+        v = {r: 0.0 for r in mn.reactions()}
     else:
-        x: dict[str, int | None] = {}
+        opt = opt if abs(opt) > lpeps else 0.0
+        v = {
+            r: vr if abs(vr) > lpeps else 0.0
+            for r, vr in v.items()
+        }
 
-    x.update({
-        m: int(concentrations.get(m, 0.0) > METABOLITE_TOLERANCE)
-        for m in mn.metabolites(True, False)
-    })
-
-    elapsed_time = estimate_next_regulatory_event(pending_events, 0.0)
-    if elapsed_time == inf: raise ValueError("No event will ever happen.")
+    thresholds = bn.thresholds if bn is not None else set()
+    elapsed_time = estimate_next_event(
+        mn,
+        thresholds,
+        obj,
+        biomass,
+        w,
+        v,
+        pending_events,
+        0.0,
+        time_tolerance,
+    ) 
 
     return (
         v,
@@ -193,7 +223,8 @@ def estimate_next_regulatory_event(
     return min(
         (
             max(0.0, event_time - current_time)
-            for _, event_time in pending_events.values()
+            for events_fixed_key in pending_events.values()
+            for _, event_time in events_fixed_key
         ),
         default=inf,
     )
@@ -270,13 +301,20 @@ def apply_due_regulatory_events(
     current_time: float,
     time_tolerance: float,
 ) -> tuple[dict[str, int | None], PendingEvents]:
-    pending_events_: PendingEvents = pending_events.copy()
     x_: dict[str, int | None] = x.copy()
+    pending_events_: PendingEvents = {}
 
-    for key, (desired_state, time) in pending_events.items():
-        if time <= current_time + time_tolerance:
-            pending_events_.pop(key)
-            x_[key] = desired_state
+    for key, events in pending_events.items():
+        remaining_events = []
+
+        for desired_state, event_time in events:
+            if event_time <= current_time + time_tolerance:
+                x_[key] = desired_state
+            else:
+                remaining_events.append((desired_state, event_time))
+
+        if remaining_events:
+            pending_events_[key] = remaining_events
 
     return x_, pending_events_
 
@@ -359,7 +397,7 @@ def advance_to_next_event(
     updated_x, updated_pending_events = apply_due_regulatory_events(
         initial_x,
         initial_pending_events,
-        next_time,
+        current_time,
         time_tolerance
     )
 
@@ -380,7 +418,7 @@ def advance_to_next_event(
             updated_x,
             desired_updated_x,
             updated_pending_events,
-            next_time,
+            current_time,
         )
 
     if bn is not None:
@@ -439,8 +477,6 @@ def advance_to_next_event(
 
     return (next_v, next_w, next_x, next_biomass, next_elapsed_time, next_pending_events)
     
-
-
 def simulate_timed_rfba(
     sbml: str | MetabolicNetwork,
     obj: str,
@@ -478,10 +514,12 @@ def simulate_timed_rfba(
         settings,
         biomass,
         time_tolerance,
+        lpeps,
         pfba,
     )
 
     simulation_states = [(v, w, x, biomass, elapsed_time, pending_events)]
+    simulation_times = [0.0]
     current_time = 0.0
     while current_time < end_time - time_tolerance:
         v, w, x, biomass, elapsed_time, pending_events = simulation_states[-1]
@@ -516,3 +554,20 @@ def simulate_timed_rfba(
         current_time += elapsed_time
 
         simulation_states.append(next_simulation_state)
+        simulation_times.append(current_time)
+
+    # --------------------------------------------------------------------------
+    # Post-processing
+    # --------------------------------------------------------------------------
+    met_cols: dict[str, str] = {
+        m: f"{m} {TAG_METABOLITE}" for m in mn.metabolites(True, False)
+    }
+    react_cols: dict[str, str] = {r: f"{r} {TAG_REACTION}" for r in mn.reactions()}
+    reg_cols: dict[str, str] = {}
+
+    if bn is not None:
+        reg_cols |= {
+            n: f"{n} {TAG_REGULATION}" for n in bn if n not in mn.metabolites()
+        }
+
+    sim: list[dict[str, float | int | None]] = []
