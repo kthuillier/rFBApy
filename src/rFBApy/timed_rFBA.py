@@ -571,3 +571,36 @@ def simulate_timed_rfba(
         }
 
     sim: list[dict[str, float | int | None]] = []
+
+    for time, simulation_state in zip(simulation_times, simulation_states):
+        v_0, w_0, x_0, biomass_0, _, _ = simulation_state
+
+        state_i: dict[str, float | int | None] = (
+            {
+                "Time": time,
+                "biomass": biomass_0,
+            }
+            | {met_cols[m]: w_0[m] for m in w_0}
+            | {react_cols[r]: v_0[r] for r in v_0}
+        )
+
+        if bn is not None:
+            state_i |= {
+                reg_cols[n]: x_0[n]
+                for n in x_0
+                if n not in mn.metabolites()
+            }
+
+        sim.append(state_i)
+
+    cols: list[str] = [
+        "Time",
+        *sorted(met_cols.values()),
+        *sorted(react_cols.values()),
+        *(sorted(reg_cols.values()) if bn is not None else []),
+        "biomass",
+    ]
+
+    sim_df: pd.DataFrame = pd.DataFrame(sim, columns=cols)
+
+    return sim_df
