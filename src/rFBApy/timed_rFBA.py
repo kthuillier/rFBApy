@@ -288,7 +288,7 @@ def update_regulatory_state(
         for r in mn.reactions()
     }
 
-    return bn(x | r_state | settings)
+    return bn(x | mext_state | r_state | settings)
 
 # update_biomass et update_kinetics importée depuis rfba.py 
 # Elles sont réutilisées telles quelles car la fonction désirée :
@@ -296,7 +296,7 @@ def update_regulatory_state(
 # update_biomass(tau=dt, biomass, growth, k=1)
 # On devra plus tard réimplémenter ces deux fonctions pour garder la cohérence.
 
-def newly_appeared_metabolites(
+def newly_appearing_metabolites(
     w: dict[str, float],
     next_w: dict[str, float],
 ) -> set[str]:
@@ -415,8 +415,8 @@ def advance_to_next_event(
 
     # Les apparitions de métabolites sont immédiatement ajoutées à `x` car elles sont
     # détectées dès le début de la période entre `current_time` et `next_time`
-    appeared_metabolites = newly_appeared_metabolites(w, next_w)
-    metabolite_overrides = {m: 1 for m in appeared}
+    appearing_metabolites = newly_appearing_metabolites(w, next_w)
+    metabolite_overrides = {m: 1 for m in appearing_metabolites}
     updated_x.update(metabolite_overrides)
 
     if bn is not None:
@@ -427,7 +427,7 @@ def advance_to_next_event(
             v,
             updated_x,
             settings,
-            appeared_metabolites,
+            appearing_metabolites,
         )
         updated_pending_events = schedule_regulatory_transitions(
             mn,
@@ -437,11 +437,26 @@ def advance_to_next_event(
             current_time,
         )
 
+    next_x = updated_x.copy()
+    for m in mn.metabolites(True, False):
+        if (w[m] > METABOLITE_TOLERANCE
+        and next_w[m] <= METABOLITE_TOLERANCE):
+            next_w[m] = 0
+            next_x[m] = 0
+
+    # Apply regulatory events occurring at next_time.
+    next_x, next_pending_events = apply_due_regulatory_events(
+        next_x,
+        updated_pending_events,
+        next_time,
+        time_tolerance
+    )
+
     if bn is not None:
         bounds |= {
             n: (0.0, 0.0)
             for n in bn
-            if n in mn.reactions() and updated_x[n] is not None and updated_x[n] == 0
+            if n in mn.reactions() and next_x[n] is not None and next_x[n] == 0
         }
     
     opt, next_v = fba.solve(bounds, pfba=pfba)
@@ -455,14 +470,6 @@ def advance_to_next_event(
             for r, vr in next_v.items()
         }
 
-    next_x = updated_x.copy()
-    for m in mn.metabolites(True, False):
-        if (w[m] > METABOLITE_TOLERANCE
-        and next_w[m] <= METABOLITE_TOLERANCE):
-            next_w[m] = 0
-            next_x[m] = 0
-
-    next_pending_events: PendingEvents = updated_pending_events.copy()
     if bn is not None:
         desired_next_x = update_regulatory_state(
             mn,
@@ -476,7 +483,7 @@ def advance_to_next_event(
             mn,
             next_x,
             desired_next_x,
-            updated_pending_events,
+            next_pending_events,
             next_time,
         )
 
@@ -566,7 +573,7 @@ def simulate_timed_rfba(
 
         if elapsed_time <= time_tolerance:
             raise RuntimeError(
-                f"Simulation did not advance in time (elapsed_time={elapsed_time})."
+                f"Simulation did not advance in time (current_time={current_time}) (elapsed_time={elapsed_time})."
             )
 
         current_time += elapsed_time
