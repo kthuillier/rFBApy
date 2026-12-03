@@ -266,10 +266,22 @@ def estimate_next_event(
 def update_regulatory_state(
     mn: MetabolicNetwork,
     bn: RegulatoryNetwork,
+    w: dict[str, float],
     v: dict[str, float],
     x: dict[str, int | None],
     settings: dict[str, int | bool | float] = {},
+    appearing_metabolites: set[str] | None = None,
 ) -> dict[str, int | None]:
+    
+    mext_state = {
+        m: w.get(m, 0.0)
+        for m in mn.metabolites(True, False)
+    }
+    # Les metabolites qui apparaissent à partir de current_time sont mise à une
+    # valeur > 0 pour déclencher les événements [m > 0] à current_time.
+    for m in appearing_metabolites or ():
+        if m in mext_state:
+            mext_state[m] = 2 * METABOLITE_TOLERANCE
 
     r_state = {
         r: v.get(r, 0)
@@ -403,15 +415,19 @@ def advance_to_next_event(
 
     # Les apparitions de métabolites sont immédiatement ajoutées à `x` car elles sont
     # détectées dès le début de la période entre `current_time` et `next_time`
-    appeared = newly_appeared_metabolites(w, next_w)
+    appeared_metabolites = newly_appeared_metabolites(w, next_w)
     metabolite_overrides = {m: 1 for m in appeared}
     updated_x.update(metabolite_overrides)
 
     if bn is not None:
         desired_updated_x = update_regulatory_state(
-            mn, bn,
-            v, updated_x,
+            mn,
+            bn,
+            w,
+            v,
+            updated_x,
             settings,
+            appeared_metabolites,
         )
         updated_pending_events = schedule_regulatory_transitions(
             mn,
@@ -443,6 +459,7 @@ def advance_to_next_event(
     for m in mn.metabolites(True, False):
         if (w[m] > METABOLITE_TOLERANCE
         and next_w[m] <= METABOLITE_TOLERANCE):
+            next_w[m] = 0
             next_x[m] = 0
 
     next_pending_events: PendingEvents = updated_pending_events.copy()
@@ -450,6 +467,7 @@ def advance_to_next_event(
         desired_next_x = update_regulatory_state(
             mn,
             bn,
+            next_w,
             next_v,
             next_x,
             settings,
